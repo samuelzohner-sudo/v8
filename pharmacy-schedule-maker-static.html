@@ -1,0 +1,658 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Pharmacy Schedule Maker — Static</title>
+  <meta name="description" content="Pharmacy Schedule Maker — static single-file web app" />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <style>html, body { background:#f0f9ff; }</style>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="text/babel">
+    const { useState } = React;
+
+    /* ===== Time & Role Constants ===== */
+    const ROLE_META = [
+      { id: "dispense", label: "Dispense" },
+      { id: "vault", label: "Vault" },
+      { id: "supply", label: "Supply" },
+      { id: "intake", label: "Intake" },
+      { id: "filling", label: "Filling" },
+      { id: "messages", label: "Messages" },
+    ];
+    const STREAK_ROLES = ["intake", "filling", "messages"];
+    const RR_ORDER = ["dispense", "vault", "supply", "intake", "filling", "messages"];
+
+    const START_MIN = 7 * 60 + 30; // 07:30
+    const END_LAST_SLOT_START = 15 * 60 + 30; // 15:30 (ends 16:30)
+    const STEP_MIN = 60;
+
+    const pad = (n) => String(n).padStart(2, "0");
+    const toLabel = (mins) => { const h=Math.floor(mins/60), m=mins%60; return `${pad(h)}:${pad(m)}`; };
+    const slotRangeLabel = (startMins) => `${toLabel(startMins)}–${toLabel(startMins + STEP_MIN)}`;
+    const makeSlots = () => { const out=[]; let t=START_MIN, idx=0; while (t<=END_LAST_SLOT_START){ out.push({index:idx++, start:t, label:slotRangeLabel(t)}); t+=STEP_MIN; } return out; };
+    const SLOTS = makeSlots();
+    const ALL_SLOT_IDXS = SLOTS.map(s => s.index);
+    const uid = () => Math.random().toString(36).slice(2,9);
+
+    /* ===== Normalizers ===== */
+    function normalizeStaffList(staff){
+      if(!Array.isArray(staff)) return [];
+      return staff.map((p,idx)=>{
+        const id = (p && typeof p.id==="string" && p.id) ? p.id : (p && p.id!=null ? String(p.id) : `gen_${uid()}_${idx}`);
+        const name = (p && typeof p.name==="string" && p.name.trim()) ? p.name.trim() : id;
+        let rolesSet;
+        if(p && p.roles instanceof Set) rolesSet = new Set(p.roles);
+        else if (p && Array.isArray(p.roles)) rolesSet = new Set(p.roles.filter(Boolean));
+        else if (p && typeof p.roles==="object" && p.roles) rolesSet = new Set(Object.keys(p.roles).filter(k=>p.roles[k]));
+        else rolesSet = new Set();
+        let fixedLunch = null;
+        if (p && (p.fixedLunch===0 || Number.isInteger(p.fixedLunch))) fixedLunch = p.fixedLunch;
+        return { id, name, roles:rolesSet, fixedLunch };
+      });
+    }
+    function normalizeAppts(appts, staffIds){
+      if(!Array.isArray(appts)) return [];
+      return appts.filter(a=>a && staffIds.has(a.staffId)).map(a=>{
+        const start = Math.max(0, Math.min(SLOTS.length-1, Number(a.slotIndex)||0));
+        const endIdxRaw = Number(a.duration) ? start + Number(a.duration) : start + 1;
+        const endIdx = Math.max(start+1, Math.min(SLOTS.length, endIdxRaw));
+        return { id:a.id||uid(), staffId:a.staffId, slotIndex:start, duration:endIdx-start, note:(a.note||"").trim() };
+      });
+    }
+
+    /* ===== Scheduler ===== */
+    function generateSchedule({ staff, appts, lunchAllowedSlots, preferUniqueDisp, requiredVaultSlots, requiredSupplySlots }){
+      const staffN = normalizeStaffList(staff);
+      const staffIds = new Set(staffN.map(s=>s.id));
+      const apptsN = normalizeAppts(appts, staffIds);
+      const slotCount = SLOTS.length;
+
+      const reqVault = requiredVaultSlots instanceof Set ? requiredVaultSlots : new Set(requiredVaultSlots||[]);
+      const reqSupply = requiredSupplySlots instanceof Set ? requiredSupplySlots : new Set(requiredSupplySlots||[]);
+
+      const roleCapabilityCount = {
+        dispense: staffN.filter(p=>p?.roles?.has?.("dispense")).length,
+        vault:    staffN.filter(p=>p?.roles?.has?.("vault")).length,
+        supply:   staffN.filter(p=>p?.roles?.has?.("supply")).length,
+        intake:   staffN.filter(p=>p?.roles?.has?.("intake")).length,
+        filling:  staffN.filter(p=>p?.roles?.has?.("filling")).length,
+        messages: staffN.filter(p=>p?.roles?.has?.("messages")).length,
+      };
+
+      const apptByStaffSlot = new Map();
+      const apptsByStaff = new Map();
+      for(const a of apptsN){
+        const dur = Math.max(1, Number(a.duration)||0);
+        for(let k=0;k<dur;k++){
+          const si=a.slotIndex+k;
+          if (si>=0 && si<slotCount){
+            apptByStaffSlot.set(`${a.staffId}:${si}`, true);
+            if(!apptsByStaff.has(a.staffId)) apptsByStaff.set(a.staffId, []);
+            apptsByStaff.get(a.staffId).push(si);
+          }
+        }
+      }
+
+      // Lunches: respect fixed lunch if no collision; otherwise balance allowed slots
+      const allowedLunch = (lunchAllowedSlots && lunchAllowedSlots.length) ? [...lunchAllowedSlots] : [Math.floor(slotCount/2)];
+      const lunchCounts = new Map(); allowedLunch.forEach(si=>lunchCounts.set(si,0));
+      const lunchSlotFor = new Map();
+      for(const person of staffN){
+        const fixed = person.fixedLunch;
+        let chosen = null;
+        if (fixed!=null && !apptByStaffSlot.has(`${person.id}:${fixed}`)) chosen = fixed;
+        if (chosen==null){
+          let best=null, bestCount=Infinity;
+          for(const si of allowedLunch){
+            if(apptByStaffSlot.has(`${person.id}:${si}`)) continue;
+            const c=lunchCounts.get(si)??0;
+            if(c<bestCount){ best=si; bestCount=c; }
+          }
+          chosen = best ?? allowedLunch[0];
+        }
+        lunchSlotFor.set(person.id, chosen);
+        if (allowedLunch.includes(chosen)) lunchCounts.set(chosen, (lunchCounts.get(chosen)??0)+1);
+      }
+
+      const roleOk = (p, role) => p?.roles?.has?.(role);
+      const isAvailable = (sid, si) => (!apptByStaffSlot.has(`${sid}:${si}`) && lunchSlotFor.get(sid)!==si);
+
+      const totalAssigned = new Map();
+      const last2RoleStreak = new Map(); // sid -> {role, run}
+      const lastRole = new Map();        // `${sid}:${si}` -> role
+      const dispenseCount = new Map();
+
+      const perSlot = Array.from({length:SLOTS.length}, ()=>({dispense:[], vault:[], supply:[], intake:[], filling:[], messages:[]}));
+      const assignedIdsPerSlot = Array.from({length:SLOTS.length}, ()=>new Set());
+
+      function scoreCandidate({ person, role, slotIndex }){
+        if(!person) return 1e9;
+        const sid=person.id; let score=0;
+        const prevRole = slotIndex>0 ? (lastRole.get(`${sid}:${slotIndex-1}`) ?? null) : null;
+        const streak = last2RoleStreak.get(sid) || { role:null, run:0 };
+        if (role===prevRole && streak.run===1) score -= 5;
+        if (STREAK_ROLES.includes(role) && streak.role===role && streak.run>=2) score += 100;
+        if (role==="dispense"){
+          const dispSoFar = dispenseCount.get(sid)||0;
+          score += (preferUniqueDisp ? dispSoFar*2 : dispSoFar*0.25);
+          if (streak.role==="dispense" && streak.run>=2) score += 1000;
+        }
+        if (role==="vault" || role==="supply"){
+          const scarcity = Math.max(1, roleCapabilityCount[role]);
+          score -= 2/scarcity;
+        }
+        score += (totalAssigned.get(sid)||0)*0.25;
+        return score;
+      }
+      function chooseCandidate({ role, slotIndex, pool }){
+        const candidates = pool.filter(p=>roleOk(p,role) && isAvailable(p.id,slotIndex) && !assignedIdsPerSlot[slotIndex].has(p.id));
+        if (!candidates.length) return null;
+        let filtered = candidates.filter(p=>{
+          const st = last2RoleStreak.get(p.id) || {role:null, run:0};
+          if (role==="dispense") return !(st.role==="dispense" && st.run>=2);
+          if (STREAK_ROLES.includes(role)) return !(st.role===role && st.run>=2);
+          return true;
+        });
+        if (!filtered.length) filtered = candidates;
+        const twos = filtered.filter(p=>{
+          const prev = slotIndex>0 ? (lastRole.get(`${p.id}:${slotIndex-1}`) ?? null) : null;
+          const st = last2RoleStreak.get(p.id) || {role:null, run:0};
+          return prev===role && st.run===1;
+        });
+        const arr = twos.length ? twos : filtered;
+        return arr.reduce((b,c)=> (scoreCandidate({person:c, role, slotIndex}) < scoreCandidate({person:b, role, slotIndex}) ? c : b));
+      }
+      function capFor(role, si){
+        if (role==="dispense") return 1;
+        if (role==="vault")   return reqVault.has(si) ? 1 : 0;
+        if (role==="supply")  return reqSupply.has(si) ? 1 : 0;
+        return Number.POSITIVE_INFINITY;
+      }
+
+      for(let si=0; si<SLOTS.length; si++){
+        const pool = staffN.filter(p=>isAvailable(p.id, si));
+
+        // Must-fill: vault → supply → dispense
+        for(const role of ["vault","supply","dispense"]){
+          const cap = capFor(role, si);
+          if (cap<=0) continue;
+          if (perSlot[si][role].length>=cap) continue;
+          const cand = chooseCandidate({ role, slotIndex: si, pool: staffN });
+          if (cand){
+            perSlot[si][role].push(cand.name);
+            assignedIdsPerSlot[si].add(cand.id);
+            lastRole.set(`${cand.id}:${si}`, role);
+            const st=last2RoleStreak.get(cand.id)||{role:null,run:0};
+            last2RoleStreak.set(cand.id, st.role===role?{role,run:st.run+1}:{role,run:1});
+            totalAssigned.set(cand.id,(totalAssigned.get(cand.id)||0)+1);
+            if (role==="dispense") dispenseCount.set(cand.id,(dispenseCount.get(cand.id)||0)+1);
+          } else {
+            perSlot[si][role].push("Empty");
+          }
+        }
+
+        // Extras round-robin
+        const counts = RR_ORDER.reduce((acc,r)=>(acc[r]=perSlot[si][r].length, acc),{});
+        let placed=true;
+        while(placed){
+          placed=false;
+          const sorted = RR_ORDER.slice().sort((a,b)=>(counts[a]-counts[b]) || (RR_ORDER.indexOf(a)-RR_ORDER.indexOf(b)));
+          let did=false;
+          for(const role of sorted){
+            const cap=capFor(role, si);
+            if (counts[role]>=cap) continue;
+            const cand = chooseCandidate({ role, slotIndex: si, pool: staffN });
+            if (cand){
+              perSlot[si][role].push(cand.name);
+              assignedIdsPerSlot[si].add(cand.id);
+              lastRole.set(`${cand.id}:${si}`, role);
+              const st=last2RoleStreak.get(cand.id)||{role:null,run:0};
+              last2RoleStreak.set(cand.id, st.role===role?{role,run:st.run+1}:{role,run:1});
+              totalAssigned.set(cand.id,(totalAssigned.get(cand.id)||0)+1);
+              if (role==="dispense") dispenseCount.set(cand.id,(dispenseCount.get(cand.id)||0)+1);
+              counts[role]++; did=true; placed=true; break;
+            }
+          }
+          if(!did) break;
+        }
+      }
+
+      const lunchRows = staffN.map(p=>({ id:p.id, name:p.name, lunchSlot:lunchSlotFor.get(p.id)??null, apptSlots: apptsByStaff.get(p.id)||[] }));
+      return { perSlot, lunchRows };
+    }
+
+    /* ===== Print Window ===== */
+    function openPrintWindow({ perSlot, lunchRows, appts, requiredVaultSlots, requiredSupplySlots }){
+      const reqVault = requiredVaultSlots instanceof Set ? requiredVaultSlots : new Set(requiredVaultSlots||[]);
+      const reqSupply = requiredSupplySlots instanceof Set ? requiredSupplySlots : new Set(requiredSupplySlots||[]);
+      const css = `body{font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto;margin:16px}h1{color:#0ea5e9;margin:0 0 8px}h2{color:#2563eb;margin:16px 0 8px}table{border-collapse:collapse;width:100%;margin-bottom:16px}th,td{border:1px solid #dbeafe;padding:8px;vertical-align:top}th{background:#eff6ff}.muted{color:#64748b}`;
+      const roleRows = perSlot.map((row,i)=>{
+        const t = SLOTS[i].label;
+        const cell = r => (row[r].length ? row[r].join(", ") : "—");
+        const v = reqVault.has(i)  ? (row.vault.length  ? row.vault.join(", ")  : "Empty") : "—";
+        const s = reqSupply.has(i) ? (row.supply.length ? row.supply.join(", ") : "Empty") : "—";
+        return `<tr><td>${t}</td><td>${cell("intake")}</td><td>${cell("filling")}</td><td>${cell("messages")}</td><td>${cell("dispense")}</td><td>${v}</td><td>${s}</td></tr>`;
+      }).join("");
+      const nameById = new Map(lunchRows.map(r=>[r.id,r.name]));
+      const buckets = SLOTS.map(sl=>({label:sl.label, items:[]}));
+      lunchRows.forEach(r=>{ if(r.lunchSlot!=null) buckets[r.lunchSlot].items.push(`${r.name}: Lunch`); });
+      (appts||[]).forEach(a=>{
+        const nm=nameById.get(a.staffId)||"(unknown)";
+        const dur=Math.max(1, Number(a.duration)||0);
+        for(let k=0;k<dur;k++){ const si=a.slotIndex+k; if(si>=0 && si<buckets.length){ const note=a.note && a.note.length?` — ${a.note}`:""; buckets[si].items.push(`${nm}: Appointment${note}`); } }
+      });
+      const timeRows = buckets.map(slot=>`<tr><td>${slot.label}</td><td>${slot.items.length?slot.items.join("; "):"—"}</td></tr>`).join("");
+      const html = `<!doctype html><html><head><meta charset="utf-8"><title>Pharmacy Schedule</title><style>${css}</style></head><body>
+        <h1>Pharmacy Schedule</h1>
+        <h2>Hourly Roles</h2>
+        <table>
+          <thead><tr><th>Time</th><th>Intake</th><th>Filling</th><th>Messages</th><th>Dispense</th><th>Vault</th><th>Supply</th></tr></thead>
+          <tbody>${roleRows}</tbody>
+        </table>
+        <h2>Lunches & Appointments</h2>
+        <table>
+          <thead><tr><th>Time</th><th>Events</th></tr></thead>
+          <tbody>${timeRows}</tbody>
+        </table>
+        <p class="muted">Generated ${new Date().toLocaleString()}</p>
+        <script>window.print()<\/script>
+      </body></html>`;
+      const w=window.open("","_blank"); if(w){ w.document.open(); w.document.write(html); w.document.close(); }
+    }
+
+    /* ===== Small UI ===== */
+    function Toggle({ checked, onChange, label, id }){
+      return (
+        <label htmlFor={id} className="flex items-center gap-3 cursor-pointer select-none">
+          <span className="text-slate-700">{label}</span>
+          <button id={id} type="button" onClick={()=>onChange(!checked)} className={`relative inline-flex h-6 w-11 items-center rounded-full transition ${checked?"bg-sky-500":"bg-slate-300"}`} aria-pressed={checked}>
+            <span className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition ${checked?"translate-x-5":"translate-x-1"}`} />
+          </button>
+        </label>
+      );
+    }
+    function RoleBadge({ role }){
+      const color={dispense:"bg-sky-100 text-sky-800",vault:"bg-violet-100 text-violet-800",supply:"bg-blue-100 text-blue-800",intake:"bg-teal-100 text-teal-800",filling:"bg-indigo-100 text-indigo-800",messages:"bg-cyan-100 text-cyan-800"}[role]||"bg-slate-100 text-slate-800";
+      const label=ROLE_META.find(r=>r.id===role)?.label||role;
+      return <span className={`px-2 py-0.5 rounded-full text-xs font-medium ${color}`}>{label}</span>;
+    }
+    function SlotToggleGrid({ title, selected, setSelected, accent="teal" }){
+      const isOn = (i)=>selected.has(i);
+      const toggle = (i)=>setSelected(prev=>{ const n=new Set(prev); n.has(i)?n.delete(i):n.add(i); return n; });
+      const chipOn = "bg-teal-100 border-teal-300 text-teal-900"; // fixed to avoid Tailwind JIT dynamic class issues
+      return (
+        <div className="bg-white/70 backdrop-blur rounded-2xl p-4 shadow-sm border border-slate-100">
+          <h3 className="text-lg font-semibold text-slate-800 mb-3">{title}</h3>
+          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2">
+            {SLOTS.map(sl=>(
+              <button key={sl.index} onClick={()=>toggle(sl.index)} className={`px-3 py-2 rounded-xl border text-sm ${isOn(sl.index)?chipOn:"bg-white border-slate-200 text-slate-600"}`}>{sl.label}</button>
+            ))}
+          </div>
+          <div className="mt-2 text-xs text-slate-500">Tip: Toggle hours ON to require staffing; OFF means not staffed.</div>
+          <div className="mt-1 text-xs">
+            <button className="underline text-sky-700" onClick={()=>setSelected(new Set(ALL_SLOT_IDXS))}>Select all</button> ·
+            <button className="underline text-sky-700" onClick={()=>setSelected(new Set())}>Clear</button>
+          </div>
+        </div>
+      );
+    }
+
+    /* ===== Editors & Grids ===== */
+    function StaffEditor({ staff, setStaff }){
+      const [name,setName]=useState("");
+      const defaultRoles=new Set(["dispense","vault","supply","intake","filling","messages"]);
+      const [roleSet,setRoleSet]=useState(defaultRoles);
+      const [fixedLunch,setFixedLunch]=useState(null);
+      const add=()=>{ const nm=name.trim(); if(!nm) return; setStaff(s=>[...s,{id:uid(),name:nm,roles:new Set(roleSet),fixedLunch}]); setName(""); setRoleSet(new Set(defaultRoles)); setFixedLunch(null); };
+      const toggleRole=(r)=>setRoleSet(prev=>{ const n=new Set(prev); n.has(r)?n.delete(r):n.add(r); return n; });
+      const remove=(id)=>setStaff(s=>s.filter(p=>p.id!==id));
+      const updateRole=(id,role)=>setStaff(s=>s.map(p=>p.id===id?{...p,roles:(()=>{const n=new Set(p.roles); n.has(role)?n.delete(role):n.add(role); return n;})()}:p));
+      const updateName=(id,nm)=>setStaff(s=>s.map(p=>p.id===id?{...p,name:nm}:p));
+      const updateFixedLunch=(id,val)=>setStaff(s=>s.map(p=>p.id===id?{...p,fixedLunch:(val==="auto"?null:Number(val))}:p));
+      return (
+        <div className="bg-white/70 backdrop-blur rounded-2xl p-4 shadow-sm border border-sky-100">
+          <h3 className="text-lg font-semibold text-slate-800 mb-3">Staff</h3>
+          <div className="flex flex-col md:flex-row gap-3 md:items-end mb-4">
+            <div className="flex-1">
+              <label className="block text-sm text-slate-600 mb-1">Name</label>
+              <input value={name} onChange={e=>setName(e.target.value)} placeholder="e.g., SrA Smith" className="w-full rounded-xl border-slate-200 focus:border-sky-400 focus:ring-sky-400 border p-2"/>
+            </div>
+            <div className="grid grid-cols-3 gap-2">
+              {ROLE_META.map(r=>(
+                <label key={r.id} className="flex items-center gap-2 text-sm">
+                  <input type="checkbox" checked={roleSet.has(r.id)} onChange={()=>toggleRole(r.id)} />
+                  <RoleBadge role={r.id}/>
+                </label>
+              ))}
+            </div>
+            <div>
+              <label className="block text-sm text-slate-600 mb-1">Fixed Lunch (optional)</label>
+              <select value={fixedLunch==null?"auto":fixedLunch} onChange={e=>setFixedLunch(e.target.value==="auto"?null:Number(e.target.value))} className="w-full rounded-xl border p-2">
+                <option value="auto">Auto</option>
+                {SLOTS.map(sl=><option key={sl.index} value={sl.index}>{sl.label}</option>)}
+              </select>
+            </div>
+            <button onClick={add} className="h-10 px-4 rounded-xl bg-sky-600 text-white font-medium hover:bg-sky-700 shadow">Add</button>
+          </div>
+          <div className="overflow-auto">
+            <table className="min-w-full text-sm">
+              <thead>
+                <tr className="text-slate-700">
+                  <th className="text-left p-2">Name</th>
+                  <th className="text-left p-2">Roles</th>
+                  <th className="text-left p-2">Fixed Lunch</th>
+                  <th className="p-2">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {staff.length===0 && <tr><td colSpan={4} className="p-3 text-slate-500">No staff added yet.</td></tr>}
+                {staff.map(p=>(
+                  <tr key={p.id} className="border-t">
+                    <td className="p-2"><input value={p.name} onChange={e=>updateName(p.id,e.target.value)} className="w-full rounded-lg border-slate-200 focus:border-sky-400 focus:ring-sky-400 border p-1.5"/></td>
+                    <td className="p-2">
+                      <div className="flex flex-wrap gap-2">
+                        {ROLE_META.map(r=>(
+                          <label key={r.id} className="flex items-center gap-2">
+                            <input type="checkbox" checked={p.roles.has(r.id)} onChange={()=>updateRole(p.id,r.id)} />
+                            <RoleBadge role={r.id}/>
+                          </label>
+                        ))}
+                      </div>
+                    </td>
+                    <td className="p-2">
+                      <select value={p.fixedLunch==null?"auto":p.fixedLunch} onChange={e=>updateFixedLunch(p.id,e.target.value)} className="rounded-lg border p-1.5">
+                        <option value="auto">Auto</option>
+                        {SLOTS.map(sl=><option key={sl.index} value={sl.index}>{sl.label}</option>)}
+                      </select>
+                    </td>
+                    <td className="p-2 text-center">
+                      <button onClick={()=>remove(p.id)} className="px-3 py-1.5 rounded-lg bg-rose-500 text-white hover:bg-rose-600">Remove</button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      );
+    }
+
+    function LunchWindow({ lunchAllowedSlots, setLunchAllowedSlots }){
+      const toggle=(i)=>setLunchAllowedSlots(arr=>arr.includes(i)?arr.filter(x=>x!==i):[...arr,i].sort((a,b)=>a-b));
+      return (
+        <div className="bg-white/70 backdrop-blur rounded-2xl p-4 shadow-sm border border-teal-100">
+          <h3 className="text-lg font-semibold text-slate-800 mb-3">Lunch Window (allowed 1-hour slots)</h3>
+          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2">
+            {SLOTS.map(sl=>(
+              <button key={sl.index} onClick={()=>toggle(sl.index)} className={`px-3 py-2 rounded-xl border text-sm ${lunchAllowedSlots.includes(sl.index)?"bg-teal-100 border-teal-300 text-teal-900":"bg-white border-slate-200 text-slate-600"}`}>{sl.label}</button>
+            ))}
+          </div>
+          <p className="text-xs text-slate-500 mt-2">Tip: pick two adjacent hours (e.g., 11:30 and 12:30) to better stagger lunches.</p>
+        </div>
+      );
+    }
+
+    function HourlyGrid({ perSlot, requiredVaultSlots, requiredSupplySlots }){
+      const reqVault = requiredVaultSlots instanceof Set ? requiredVaultSlots : new Set(requiredVaultSlots||[]);
+      const reqSupply = requiredSupplySlots instanceof Set ? requiredSupplySlots : new Set(requiredSupplySlots||[]);
+      return (
+        <div className="bg-white/70 backdrop-blur rounded-2xl p-4 shadow-sm border border-indigo-100">
+          <h3 className="text-lg font-semibold text-slate-800 mb-3">Hourly Schedule</h3>
+          <div className="overflow-auto">
+            <table className="min-w-full text-sm">
+              <thead>
+                <tr className="text-slate-700">
+                  <th className="text-left p-2">Time</th>
+                  <th className="text-left p-2">Intake</th>
+                  <th className="text-left p-2">Filling</th>
+                  <th className="text-left p-2">Messages</th>
+                  <th className="text-left p-2">Dispense (1)</th>
+                  <th className="text-left p-2">Vault</th>
+                  <th className="text-left p-2">Supply</th>
+                </tr>
+              </thead>
+              <tbody>
+                {perSlot.map((row,i)=>(
+                  <tr key={i} className="border-t">
+                    <td className="p-2 font-medium text-slate-800">{SLOTS[i].label}</td>
+                    {["intake","filling","messages","dispense","vault","supply"].map(col=>(
+                      <td key={col} className="p-2">
+                        <div className="flex flex-wrap gap-1">
+                          {((col==="vault" && !reqVault.has(i)) || (col==="supply" && !reqSupply.has(i)))
+                            ? <span className="text-slate-400">—</span>
+                            : (row[col].length ? row[col].map((nm,idx)=><span key={idx} className="px-2 py-0.5 rounded-lg bg-indigo-50 text-indigo-800">{nm}</span>) : <span className="px-2 py-0.5 rounded-lg bg-indigo-50 text-indigo-800">Empty</span>)
+                          }
+                        </div>
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      );
+    }
+
+    function AppointmentsEditor({ staff, appts, setAppts }){
+      const [staffId,setStaffId]=useState("");
+      const [slotIndex,setSlotIndex]=useState(0);
+      const [backIndex,setBackIndex]=useState(1);
+      const [note,setNote]=useState("");
+      const onChangeStart=(val)=>{ const si=Number(val)||0; setSlotIndex(si); if(backIndex<=si) setBackIndex(Math.min(si+1,SLOTS.length)); };
+      const onChangeBack=(val)=>setBackIndex(Number(val));
+      const add=()=>{
+        if(!staffId) return;
+        const start=Number(slotIndex);
+        const endIdx=Math.max(Number(backIndex), start+1);
+        const clampedEnd=Math.min(endIdx, SLOTS.length);
+        const duration=clampedEnd-start;
+        setAppts(a=>[...a,{id:uid(), staffId, slotIndex:start, duration, note:note.trim()}]);
+        setStaffId(""); setSlotIndex(0); setBackIndex(1); setNote("");
+      };
+      const remove=(id)=>setAppts(a=>a.filter(x=>x.id!==id));
+      const endBoundaryLabel=(endIdx)=>{
+        if(endIdx<SLOTS.length) return toLabel(SLOTS[endIdx].start);
+        const endMins=SLOTS[SLOTS.length-1].start + STEP_MIN;
+        return toLabel(endMins);
+      };
+      return (
+        <div className="bg-white/70 backdrop-blur rounded-2xl p-4 shadow-sm border border-indigo-100">
+          <h3 className="text-lg font-semibold text-slate-800 mb-3">Appointments</h3>
+          <div className="grid grid-cols-1 md:grid-cols-6 gap-3 items-end mb-3">
+            <div>
+              <label className="block text-sm text-slate-600 mb-1">Member</label>
+              <select value={staffId} onChange={e=>setStaffId(e.target.value)} className="w-full rounded-xl border p-2">
+                <option value="">Select</option>
+                {staff.map(s=><option key={s.id} value={s.id}>{s.name}</option>)}
+              </select>
+            </div>
+            <div>
+              <label className="block text-sm text-slate-600 mb-1">Out (start)</label>
+              <select value={slotIndex} onChange={e=>onChangeStart(e.target.value)} className="w-full rounded-xl border p-2">
+                {SLOTS.map(sl=><option key={sl.index} value={sl.index}>{toLabel(sl.start)}</option>)}
+              </select>
+            </div>
+            <div>
+              <label className="block text-sm text-slate-600 mb-1">Back (return)</label>
+              <select value={backIndex} onChange={e=>onChangeBack(e.target.value)} className="w-full rounded-xl border p-2">
+                {Array.from({length:SLOTS.length-slotIndex},(_,k)=>slotIndex+1+k).map(i=>(<option key={i} value={i}>{endBoundaryLabel(i)}</option>))}
+                <option value={SLOTS.length}>{endBoundaryLabel(SLOTS.length)} (end)</option>
+              </select>
+            </div>
+            <div className="md:col-span-2">
+              <label className="block text-sm text-slate-600 mb-1">Note / Reason</label>
+              <input value={note} onChange={e=>setNote(e.target.value)} placeholder="e.g., Dental appt" className="w-full rounded-xl border p-2"/>
+            </div>
+            <div className="flex items-end">
+              <button onClick={add} className="h-10 px-4 rounded-xl bg-indigo-600 text-white font-medium hover:bg-indigo-700 shadow">Add</button>
+            </div>
+          </div>
+          <div className="overflow-auto">
+            <table className="min-w-full text-sm">
+              <thead>
+                <tr className="text-slate-700">
+                  <th className="text-left p-2">Member</th>
+                  <th className="text-left p-2">Out → Back</th>
+                  <th className="text-left p-2">Note</th>
+                  <th className="p-2">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {appts.length===0 && <tr><td colSpan={4} className="p-3 text-slate-500">No appointments added.</td></tr>}
+                {appts.map(a=>{
+                  const startLabel=toLabel(SLOTS[a.slotIndex].start);
+                  const endIdx=a.slotIndex + a.duration;
+                  const endLabel=endBoundaryLabel(endIdx);
+                  return (
+                    <tr key={a.id} className="border-t">
+                      <td className="p-2">{staff.find(s=>s.id===a.staffId)?.name || "(deleted)"}</td>
+                      <td className="p-2">{startLabel} → {endLabel}</td>
+                      <td className="p-2">{a.note || <span className="text-slate-400">—</span>}</td>
+                      <td className="p-2 text-center"><button onClick={()=>remove(a.id)} className="px-3 py-1.5 rounded-lg bg-rose-500 text-white hover:bg-rose-600">Remove</button></td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      );
+    }
+
+    function LunchApptGrid({ lunchRows, appts }){
+      const nameById = new Map(lunchRows.map(r=>[r.id,r.name]));
+      return (
+        <div className="bg-white/70 backdrop-blur rounded-2xl p-4 shadow-sm border border-sky-100">
+          <h3 className="text-lg font-semibold text-slate-800 mb-3">Lunches & Appointments</h3>
+          <div className="overflow-auto">
+            <table className="min-w-full text-sm">
+              <thead>
+                <tr className="text-slate-700">
+                  <th className="text-left p-2">Time</th>
+                  <th className="text-left p-2">Events</th>
+                </tr>
+              </thead>
+              <tbody>
+                {SLOTS.map((slot,i)=>{
+                  const items=[];
+                  lunchRows.forEach(r=>{ if(r.lunchSlot===i) items.push(`${r.name}: Lunch`); });
+                  appts.forEach(a=>{
+                    const nm=nameById.get(a.staffId) || "(unknown)";
+                    const dur=Math.max(1, Number(a.duration)||0);
+                    for(let k=0;k<dur;k++){ if(a.slotIndex+k===i){ items.push(`${nm}: Appointment${a.note?` — ${a.note}`:""}`); } }
+                  });
+                  return (
+                    <tr key={i} className="border-t">
+                      <td className="p-2 font-medium text-slate-800">{slot.label}</td>
+                      <td className="p-2">{items.length?items.join("; "):<span className="text-slate-400">—</span>}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      );
+    }
+
+    /* ===== Dev Tests ===== */
+    function runTests(){
+      const mkStaff=(names,rolesByName)=>names.map(n=>({id:n,name:n,roles:new Set(rolesByName[n]||ROLE_META.map(r=>r.id))}));
+      const s1=mkStaff(["A","B","C","D"],{A:["dispense","intake","vault","supply","filling","messages"],B:["dispense","intake","vault","supply"],C:["intake","filling","messages","vault","supply"],D:["intake","filling","messages","vault","supply"]});
+      const r1=generateSchedule({staff:s1, appts:[], lunchAllowedSlots:[3,4], preferUniqueDisp:true, requiredVaultSlots:new Set(ALL_SLOT_IDXS), requiredSupplySlots:new Set(ALL_SLOT_IDXS)});
+      const t1=r1.perSlot.every(row=>row.dispense.length===1);
+      const dispNames=r1.perSlot.map(r=>r.dispense[0]); let ok=true,str=1; for(let i=1;i<dispNames.length;i++){str=(dispNames[i]===dispNames[i-1])?str+1:1; if(str>2){ok=false;break;}} const t2=ok;
+      const t3=r1.perSlot.every(row=>row.vault.length===1 && row.supply.length===1);
+      const s4=mkStaff(["X","Y"],{X:["dispense","intake","vault","supply"],Y:["dispense","intake","vault","supply"]});
+      const a4=[{id:"ap1",staffId:"X",slotIndex:2,duration:1,note:"Appt"}];
+      const r4=generateSchedule({staff:s4, appts:a4, lunchAllowedSlots:[4], preferUniqueDisp:true, requiredVaultSlots:new Set(ALL_SLOT_IDXS), requiredSupplySlots:new Set(ALL_SLOT_IDXS)});
+      const t4=!r4.perSlot[2].dispense.includes("X") && !r4.perSlot[2].intake.includes("X") && !r4.perSlot[2].vault.includes("X") && !r4.perSlot[2].supply.includes("X");
+      const s5=mkStaff(["P1","P2","P3"],{P1:ROLE_META.map(r=>r.id),P2:ROLE_META.map(r=>r.id),P3:ROLE_META.map(r=>r.id)});
+      const r5=generateSchedule({staff:s5, appts:[], lunchAllowedSlots:[4], preferUniqueDisp:true, requiredVaultSlots:new Set([0]), requiredSupplySlots:new Set([0])});
+      const t5 = r5.perSlot[0].dispense.length===1 && r5.perSlot[0].vault.length===1 && r5.perSlot[0].supply.length===1 && r5.perSlot[0].intake.length===0;
+      const s6=mkStaff(["L1","L2"],{L1:["intake"],L2:["intake"]});
+      const a6=[{id:"ap6",staffId:"L1",slotIndex:4,duration:1,note:"MD"}];
+      const r6=generateSchedule({staff:s6, appts:a6, lunchAllowedSlots:[4,5], preferUniqueDisp:true, requiredVaultSlots:new Set(), requiredSupplySlots:new Set()});
+      const lunchL1=r6.lunchRows.find(x=>x.name==="L1").lunchSlot; const t6=lunchL1!==4;
+      const s7=[{name:"Z"},{id:"Q",name:"Q",roles:["intake"]}];
+      let t7=false; try{ const r7=generateSchedule({staff:s7, appts:[], lunchAllowedSlots:[4], preferUniqueDisp:true, requiredVaultSlots:new Set(), requiredSupplySlots:new Set()}); t7=!!(r7 && r7.perSlot && r7.lunchRows);}catch(e){ t7=false; }
+      return [{name:"Dispense limited to 1 per slot",pass:t1},{name:"Dispense ≤2h streaks",pass:t2},{name:"Vault & Supply must-fill when required",pass:t3},{name:"Appointments block availability",pass:t4},{name:"RR priority sanity",pass:t5},{name:"Lunch avoids appt",pass:t6},{name:"Robust to missing fields",pass:t7}];
+    }
+    function TestPanel(){
+      const [results,setResults]=useState(null);
+      return (
+        <div className="bg-white/70 backdrop-blur rounded-2xl p-4 shadow-sm border border-emerald-100">
+          <div className="flex items-center justify-between mb-2"><h3 className="text-lg font-semibold text-slate-800">Dev Tests</h3><button onClick={()=>setResults(runTests())} className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700">Run tests</button></div>
+          {!results && <p className="text-sm text-slate-600">Click "Run tests" to validate core rules.</p>}
+          {results && (<ul className="space-y-1 text-sm">{results.map((r,i)=>(<li key={i} className={`flex items-center gap-2 ${r.pass?"text-emerald-700":"text-rose-700"}`}><span className={`inline-block w-2 h-2 rounded-full ${r.pass?"bg-emerald-500":"bg-rose-500"}`}/>{r.name}</li>))}</ul>)}
+        </div>
+      );
+    }
+
+    /* ===== Main App ===== */
+    function PharmacyScheduleMaker(){
+      const [staff,setStaff]=useState([]);
+      const [appts,setAppts]=useState([]);
+      const [preferUniqueDisp,setPreferUniqueDisp]=useState(true);
+      const defaultLunch=SLOTS.filter(sl=>[11*60+30,12*60+30].includes(sl.start)).map(sl=>sl.index);
+      const [lunchAllowedSlots,setLunchAllowedSlots]=useState(defaultLunch);
+      const [requiredVaultSlots,setRequiredVaultSlots]=useState(new Set());
+      const [requiredSupplySlots,setRequiredSupplySlots]=useState(new Set());
+      const [result,setResult]=useState(null);
+      const onGenerate=()=>{ const schedule=generateSchedule({staff,appts,lunchAllowedSlots,preferUniqueDisp,requiredVaultSlots,requiredSupplySlots}); setResult(schedule); };
+      const onPrint=()=>{ if(result) openPrintWindow({...result, appts, requiredVaultSlots, requiredSupplySlots}); };
+      return (
+        <div className="min-h-screen bg-gradient-to-br from-sky-50 via-cyan-50 to-indigo-50 text-slate-800">
+          <header className="px-4 md:px-8 py-6">
+            <h1 className="text-2xl md:text-3xl font-bold text-slate-900">Pharmacy Schedule Maker</h1>
+            <p className="text-slate-600">Hours: 07:30–16:30 • 1-hour lunch • Fixed Lunch option • Vault/Supply hours selectable (must‑fill when ON) • Extras balanced by priority (Dispense → Vault → Supply → Intake → Filling → Messages) • Dispense ≤2h streaks (unique preferred)</p>
+          </header>
+          <main className="px-4 md:px-8 pb-16 space-y-6">
+            <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
+              <div className="xl:col-span-2 space-y-6">
+                <StaffEditor staff={staff} setStaff={setStaff}/>
+                <AppointmentsEditor staff={staff} appts={appts} setAppts={setAppts}/>
+              </div>
+              <div className="space-y-6">
+                <div className="bg-white/70 backdrop-blur rounded-2xl p-4 shadow-sm border border-sky-100">
+                  <h3 className="text-lg font-semibold text-slate-800 mb-3">Setup</h3>
+                  <div className="space-y-3">
+                    <Toggle id="unique-disp" checked={preferUniqueDisp} onChange={setPreferUniqueDisp} label="Prefer unique dispensers"/>
+                    <div className="text-xs text-slate-500">Dispense rotation is capped at 2 consecutive hours.</div>
+                  </div>
+                </div>
+                <LunchWindow lunchAllowedSlots={lunchAllowedSlots} setLunchAllowedSlots={setLunchAllowedSlots}/>
+                <SlotToggleGrid title="When is Vault needed? (toggle hours)" selected={requiredVaultSlots} setSelected={setRequiredVaultSlots}/>
+                <SlotToggleGrid title="When is Supply needed? (toggle hours)" selected={requiredSupplySlots} setSelected={setRequiredSupplySlots}/>
+                <TestPanel/>
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-3">
+              <button onClick={onGenerate} className="px-5 py-2.5 rounded-xl bg-sky-600 text-white font-semibold hover:bg-sky-700 shadow">Generate Schedule</button>
+              <button onClick={onPrint} disabled={!result} className={`px-5 py-2.5 rounded-xl font-semibold shadow ${result?"bg-indigo-600 text-white hover:bg-indigo-700":"bg-slate-300 text-slate-600 cursor-not-allowed"}`}>Print</button>
+            </div>
+            {result ? (
+              <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
+                <HourlyGrid perSlot={result.perSlot} requiredVaultSlots={requiredVaultSlots} requiredSupplySlots={requiredSupplySlots}/>
+                <LunchApptGrid lunchRows={result.lunchRows} appts={appts}/>
+              </div>
+            ) : (
+              <div className="text-slate-600 text-sm">Add staff, set Vault/Supply hours, add appointments, pick a lunch window, then click <span className="font-semibold">Generate Schedule</span>.</div>
+            )}
+          </main>
+          <footer className="px-4 md:px-8 py-6 text-xs text-slate-500">Built for must‑fill Dispense (1), toggleable Vault/Supply (1), fair lunches, appointment awareness, and balanced extras by priority.</footer>
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById("root")).render(<PharmacyScheduleMaker/>);
+  </script>
+</body>
+</html>
